@@ -13,7 +13,10 @@ CHIP_SIZE = 256
 ZOOM = 18
 BLOCK_COUNT = 8
 TILE_X, TILE_Y = 193232, 109610
-LABEL_CYCLE = (1, 4)
+LABEL_CYCLE = (0, 3)
+DAMAGE_NAMES = ("no-damage", "minor-damage", "major-damage", "destroyed")
+# The labels this module writes, hosted for the integration test: predict accepts only https footprints.
+TOY_FOOTPRINTS_URL = "https://huggingface.co/hotosm/earthquake-damage-assessment-model/resolve/4650268d067444cf3007afe1fefdcec9058bdb3f/ci/toy-footprints.geojson"
 
 
 def _tiles() -> list[tuple[int, int]]:
@@ -51,7 +54,6 @@ def _center_square(x: int, y: int) -> list[list[float]]:
 
 
 def create_toy_data(root: Path) -> dict[str, Any]:
-    """Post chips, pre chips of the same tiles, and damage labels 1 and 4."""
     chips_dir, pre_chips_dir, labels_dir = root / "chips", root / "chips-pre", root / "labels"
     for directory in (chips_dir, pre_chips_dir, labels_dir):
         directory.mkdir()
@@ -64,7 +66,10 @@ def create_toy_data(root: Path) -> dict[str, Any]:
         features.append(
             {
                 "type": "Feature",
-                "properties": {"label": LABEL_CYCLE[index % len(LABEL_CYCLE)]},
+                "properties": {
+                    "class": DAMAGE_NAMES[LABEL_CYCLE[index % len(LABEL_CYCLE)]],
+                    "label": LABEL_CYCLE[index % len(LABEL_CYCLE)],
+                },
                 "geometry": {"type": "Polygon", "coordinates": [_center_square(x, y)]},
             }
         )
@@ -84,7 +89,7 @@ def create_toy_data(root: Path) -> dict[str, Any]:
         "dataset_stac_item": stac_path,
         "predict_images": {"post": str(chips_dir), "pre": str(pre_chips_dir)},
         "predict_params": {
-            "buildings_geojson_uri": str(labels_geojson),
+            "buildings_geojson_uri": TOY_FOOTPRINTS_URL,
             "confidence_threshold": 0.0,
         },
     }
@@ -127,12 +132,8 @@ def _build_dataset_stac_item(chips_dir: Path, pre_chips_dir: Path, labels_dir: P
             "description": "Toy building damage dataset",
             "label:type": "vector",
             "label:tasks": ["segmentation"],
-            "label:classes": [
-                {"name": "damage", "classes": ["no-damage"]},
-                {"name": "damage", "classes": ["minor-damage"]},
-                {"name": "damage", "classes": ["major-damage"]},
-                {"name": "damage", "classes": ["destroyed"]},
-            ],
+            "label:properties": ["class"],
+            "label:classes": [{"name": "class", "classes": list(DAMAGE_NAMES)}],
             "label:description": "Building damage labels",
             "keywords": ["building"],
             "fair:user_id": "test",

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -95,10 +97,15 @@ def _dataset_item() -> pystac.Item:
         },
         bbox=[85.51, 27.63, 85.53, 27.64],
         geometry_type="polygon",
+        gsd=0.53,
     )
 
 
-_EVALUATED = {"fair/accuracy": 0.9}
+_EVALUATED = {"fair/accuracy": 0.9, "fair/baseline_metrics": {"accuracy": 0.85}}
+SPLIT_INFO = {
+    "train_chip_names": ["OAM-386400-220000-19.tif", "OAM-386401-220000-19.tif"],
+    "val_chip_names": ["OAM-386403-220000-19.tif"],
+}
 
 
 def _mock_mv(params: dict[str, Any] | None = None, *, weights_found: bool = True) -> tuple[MagicMock, MagicMock]:
@@ -107,6 +114,7 @@ def _mock_mv(params: dict[str, Any] | None = None, *, weights_found: bool = True
     mv.run_metadata = dict(_EVALUATED)
 
     step = MagicMock()
+    step.run_metadata = {"fair/split": {"strategy": "spatial"}}
     step.config.parameters = params or {}
     step.start_time = datetime(2024, 6, 1, 12, 0, tzinfo=UTC)
     step.end_time = datetime(2024, 6, 1, 13, 30, tzinfo=UTC)
@@ -128,9 +136,10 @@ def _mock_mv(params: dict[str, Any] | None = None, *, weights_found: bool = True
         onnx_art = MagicMock()
         onnx_art.uri = "s3://artifact-store/model/output/abc123-onnx"
         onnx_art.id = "artifact-version-uuid-002"
-        mv.get_artifact.side_effect = lambda name: {"trained_model_artifact": weights_art, "onnx_model": onnx_art}.get(
-            name
-        )
+        split_art = MagicMock()
+        split_art.load.return_value = SPLIT_INFO
+        artifacts = {"trained_model_artifact": weights_art, "onnx_model": onnx_art, "split_info": split_art}
+        mv.get_artifact.side_effect = artifacts.get
     else:
         mv.get_artifact.return_value = None
     return mv, client
@@ -335,6 +344,18 @@ def test_publish_title_override(mock_cls, cm):
 
 
 @patch("fair.zenml.promotion.Client")
+def test_publish_describes_an_undescribed_model_by_its_base_model(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    base_title = cm.get_item("base-models", "example-unet").properties["title"]
+
+    item = _publish(cm, version=1, description="")
+
+    assert item.properties["description"] == f"unet-finetuned-banepa, fine-tuned from {base_title}"
+
+
+@patch("fair.zenml.promotion.Client")
 def test_publish_keeps_mlm_name_stable_across_versions(mock_cls, cm):
     """Two promotes of the same model_name -> same mlm:name, distinct ids."""
     mv, client = _mock_mv({"epochs": 1})
@@ -389,13 +410,55 @@ def test_publish_uses_wall_time_for_duration(mock_cls, cm):
 @patch("fair.zenml.promotion.Client")
 def test_publish_stores_fair_metrics(mock_cls, cm):
     mv, client = _mock_mv({"epochs": 1})
-    mv.run_metadata = {"fair/accuracy": 0.95, "fair/mean_iou": 0.80, "other_key": "ignored"}
+    mv.run_metadata = {
+        "fair/accuracy": 0.95,
+        "fair/mean_iou": 0.80,
+        "fair/baseline_metrics": {"accuracy": 0.9, "mean_iou": 0.75},
+        "other_key": "ignored",
+    }
     mock_cls.return_value = client
     client.get_model_version.return_value = mv
     item = _publish(cm, version=1)
     assert item.properties["fair:metrics"] == {"accuracy": 0.95, "mean_iou": 0.80}
     assert "fair:accuracy" not in item.properties
     assert "other_key" not in item.properties
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_stores_baseline_metrics_beside_fair_metrics(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mv.run_metadata = {**_EVALUATED, "fair/baseline_metrics": {"accuracy": 0.85}}
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    assert item.properties["fair:metrics"] == {"accuracy": 0.9}
+    assert item.properties["fair:baseline_metrics"] == {"accuracy": 0.85}
+
+
+@patch("fair.zenml.promotion._upload_model_artifacts")
+@patch("fair.zenml.promotion.Client")
+def test_publish_fails_before_uploading_when_baseline_metrics_are_not_logged(mock_cls, mock_upload, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mv.run_metadata = {"fair/accuracy": 0.9}
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    with pytest.raises(RuntimeError, match="No baseline metrics logged"):
+        _publish(cm)
+    mock_upload.assert_not_called()
+
+
+@patch("fair.zenml.promotion._upload_model_artifacts")
+@patch("fair.zenml.promotion.Client")
+def test_publish_fails_before_uploading_when_a_baseline_metric_is_missing(mock_cls, mock_upload, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mv.run_metadata = {**_EVALUATED, "fair/baseline_metrics": {"mean_iou": 0.8}}
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    with pytest.raises(RuntimeError, match="Baseline metrics do not match"):
+        _publish(cm)
+    mock_upload.assert_not_called()
 
 
 @patch("fair.zenml.promotion._upload_model_artifacts")
@@ -440,6 +503,128 @@ def test_publish_stores_training_metrics_asset(mock_cls, cm):
     asset = item.assets["training-metrics"]
     assert asset.media_type == "application/json"
     assert asset.href.endswith(".json")
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_stores_the_split_areas_as_geojson(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    asset = item.assets["splits"]
+    areas = json.loads(Path(asset.href).read_text())
+    assert asset.media_type == "application/geo+json"
+    assert [feature["properties"]["ml-aoi:split"] for feature in areas["features"]] == ["train", "validate"]
+
+
+def _log_split_on_split_step(client: MagicMock, logged: Any) -> None:
+    run = client.list_model_version_pipeline_run_links.return_value.items[0].pipeline_run
+    split_step = MagicMock()
+    split_step.run_metadata = {"fair/split": logged}
+    run.steps.get.side_effect = {"split_dataset": split_step, "train_model": run.steps.get.return_value}.get
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_reads_fair_split_from_the_split_step_without_chip_names_or_areas(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    areas = {"train": {"type": "Point", "coordinates": [0, 0]}}
+    _log_split_on_split_step(client, {"strategy": "spatial", "val_count": 1, "split_areas": areas, **SPLIT_INFO})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    assert item.properties["fair:split"] == {"strategy": "spatial", "val_count": 1}
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_takes_gsd_from_the_training_dataset(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    assert item.properties["gsd"] == 0.53
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_refuses_fair_split_that_is_not_a_dict(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    _log_split_on_split_step(client, "spatial")
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    with pytest.raises(TypeError, match="not a dict"):
+        _publish(cm, version=1)
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_refuses_a_split_step_that_logged_no_fair_split(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    run = client.list_model_version_pipeline_run_links.return_value.items[0].pipeline_run
+    run.steps.get.return_value.run_metadata = {}
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    with pytest.raises(RuntimeError, match="without logging fair/split"):
+        _publish(cm, version=1)
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_refuses_a_run_without_split_info(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    artifacts = {name: mv.get_artifact(name) for name in ("trained_model_artifact", "onnx_model")}
+    mv.get_artifact.side_effect = artifacts.get
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    with pytest.raises(RuntimeError, match="No 'split_info' artifact"):
+        _publish(cm, version=1)
+
+
+def _with_tuned_params(mv: MagicMock, tuned: dict[str, Any]) -> None:
+    artifacts = {name: mv.get_artifact(name) for name in ("trained_model_artifact", "onnx_model", "split_info")}
+    tuned_art = MagicMock()
+    tuned_art.load.return_value = tuned
+    mv.get_artifact.side_effect = {**artifacts, "recommended_inference_params": tuned_art}.get
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_writes_recommended_inference_params_over_the_base_defaults(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    _with_tuned_params(mv, {"confidence_threshold": 0.42})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    assert item.properties["mlm:hyperparameters"]["inference.confidence_threshold"] == 0.42
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_refuses_recommended_inference_params_the_base_model_does_not_declare(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    _with_tuned_params(mv, {"flow_steps": 24})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    with pytest.raises(RuntimeError, match="'flow_steps'"):
+        _publish(cm, version=1)
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_refuses_recommended_inference_params_outside_the_spec_range(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    _with_tuned_params(mv, {"confidence_threshold": 1.5})
+    base = _base_model_item()
+    base.properties["fair:hyperparameters_spec"] = [
+        {"key": "confidence_threshold", "type": "float", "default": 0.5, "min": 0.0, "max": 1.0}
+    ]
+    cm.publish_item("base-models", base)
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    with pytest.raises(RuntimeError, match="fair:hyperparameters_spec"):
+        _publish(cm, version=1)
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_keeps_the_base_inference_defaults_without_recommended_inference_params(mock_cls, cm):
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+    item = _publish(cm, version=1)
+    assert item.properties["mlm:hyperparameters"]["inference.confidence_threshold"] == 0.5
 
 
 @patch("fair.zenml.promotion.Client")
@@ -525,3 +710,113 @@ def test_delete_model(mock_cls, cm):
     remaining = [i for i in cm.list_items("local-models") if i.properties.get("mlm:name") == "unet-finetuned-banepa"]
     assert len(remaining) == 0
     mock_cls.return_value.delete_model.assert_called_once_with("unet-finetuned-banepa")
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_previews_the_local_model_on_its_dataset_pre_and_post_imagery(mock_cls, tmp_path):
+    base = _base_model_item()
+    base.properties["fair:preview"] = {
+        "center": [0.5, 0.5],
+        "zoom": {"recommended": 18},
+        "imagery": {"url": "https://base-post/{z}/{x}/{y}", "type": "tms"},
+        "pre_imagery": {"url": "https://base-pre/{z}/{x}/{y}", "type": "tms"},
+    }
+    dataset = _dataset_item()
+    dataset.properties["fair:source_imagery"] = "https://area-post/{z}/{x}/{y}"
+    dataset.add_link(pystac.Link(rel="source", target="https://area-pre/{z}/{x}/{y}", title="Imagery for input pre"))
+    initialize_catalog(str(tmp_path / "catalog.json"))
+    catalog = StacCatalogManager(str(tmp_path / "catalog.json"))
+    catalog.publish_item("base-models", base)
+    catalog.publish_item("datasets", dataset)
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    preview = _publish(catalog, version=1).properties["fair:preview"]
+
+    assert preview["imagery"]["url"] == "https://area-post/{z}/{x}/{y}"
+    assert preview["pre_imagery"]["url"] == "https://area-pre/{z}/{x}/{y}"
+
+
+class _ApiCatalog(StacCatalogManager):
+    """Returns items as a STAC API does: parsed from JSON, with a root link to the API."""
+
+    def get_item(self, collection_id: str, item_id: str) -> pystac.Item:
+        item = super().get_item(collection_id, item_id).to_dict()
+        item["links"] = [link for link in item["links"] if link["rel"] != "root"]
+        item["links"].append({"rel": "root", "href": "http://127.0.0.1:9/stac/", "type": "application/json"})
+        return pystac.Item.from_dict(item)
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_reads_the_dataset_pre_imagery_without_fetching_the_catalog_root(mock_cls, tmp_path):
+    base = _base_model_item()
+    base.properties["fair:preview"] = {
+        "center": [0.5, 0.5],
+        "zoom": {"recommended": 18},
+        "imagery": {"url": "https://base-post/{z}/{x}/{y}", "type": "tms"},
+        "pre_imagery": {"url": "https://base-pre/{z}/{x}/{y}", "type": "tms"},
+    }
+    dataset = _dataset_item()
+    dataset.properties["fair:source_imagery"] = "https://area-post/{z}/{x}/{y}"
+    dataset.add_link(pystac.Link(rel="source", target="https://area-pre/{z}/{x}/{y}", title="Imagery for input pre"))
+    initialize_catalog(str(tmp_path / "catalog.json"))
+    catalog = _ApiCatalog(str(tmp_path / "catalog.json"))
+    catalog.publish_item("base-models", base)
+    catalog.publish_item("datasets", dataset)
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    preview = _publish(catalog, version=1).properties["fair:preview"]
+
+    assert preview["pre_imagery"]["url"] == "https://area-pre/{z}/{x}/{y}"
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_keeps_the_base_pre_imagery_when_the_dataset_has_no_post_imagery(mock_cls, tmp_path):
+    base = _base_model_item()
+    base.properties["fair:preview"] = {
+        "center": [0.5, 0.5],
+        "zoom": {"recommended": 18},
+        "imagery": {"url": "https://base-post/{z}/{x}/{y}", "type": "tms"},
+        "pre_imagery": {"url": "https://base-pre/{z}/{x}/{y}", "type": "tms"},
+    }
+    dataset = _dataset_item()
+    dataset.add_link(pystac.Link(rel="source", target="https://area-pre/{z}/{x}/{y}", title="Imagery for input pre"))
+    initialize_catalog(str(tmp_path / "catalog.json"))
+    catalog = StacCatalogManager(str(tmp_path / "catalog.json"))
+    catalog.publish_item("base-models", base)
+    catalog.publish_item("datasets", dataset)
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    preview = _publish(catalog, version=1).properties["fair:preview"]
+
+    assert preview["imagery"]["url"] == "https://base-post/{z}/{x}/{y}"
+    assert preview["pre_imagery"]["url"] == "https://base-pre/{z}/{x}/{y}"
+
+
+@patch("fair.zenml.promotion.Client")
+def test_publish_adds_no_pre_imagery_for_a_single_input_model(mock_cls, tmp_path):
+    dataset = _dataset_item()
+    dataset.properties["fair:source_imagery"] = "https://area-post/{z}/{x}/{y}"
+    base = _base_model_item()
+    base.properties["fair:preview"] = {
+        "center": [0.5, 0.5],
+        "zoom": {"recommended": 18},
+        "imagery": {"url": "https://base-post/{z}/{x}/{y}", "type": "tms"},
+    }
+    initialize_catalog(str(tmp_path / "catalog.json"))
+    catalog = StacCatalogManager(str(tmp_path / "catalog.json"))
+    catalog.publish_item("base-models", base)
+    catalog.publish_item("datasets", dataset)
+    mv, client = _mock_mv({"epochs": 1})
+    mock_cls.return_value = client
+    client.get_model_version.return_value = mv
+
+    preview = _publish(catalog, version=1).properties["fair:preview"]
+
+    assert preview["imagery"]["url"] == "https://area-post/{z}/{x}/{y}"
+    assert "pre_imagery" not in preview

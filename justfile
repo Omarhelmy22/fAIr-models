@@ -5,7 +5,7 @@ stac := "python3 scripts/stac_asset.py"
 
 [doc('Install deps, bring up the stack, register the ZenML stack')]
 setup:
-    uv sync --group dev --group docs --extra k8s
+    uv sync --group dev --group docs --extra k8s --extra bundle
     uv run pre-commit install --hook-type commit-msg --hook-type pre-commit
     {{ compose }} up -d --wait
     uv run zenml init >/dev/null
@@ -14,7 +14,7 @@ setup:
     @echo "Stack up. ZenML :8080  MLflow :5000  STAC :8082  MinIO :9001"
     @echo "Next: 'just build' to build model images, then 'just example'."
 
-[doc('Build model image(s). No arg = all (e.g. `just build dinov3s_buildings`)')]
+[doc('Build model image(s). No arg = all (e.g. `just build dinov3_convnext_buildings`)')]
 build model="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -25,7 +25,7 @@ build model="":
         docker build -f "$d/Dockerfile" --target runtime -t "$href" .
     done
 
-[doc('Run example pipeline(s). No arg = all (e.g. `just example dinov3s_buildings`)')]
+[doc('Run example pipeline(s). No arg = all (e.g. `just example dinov3_convnext_buildings`)')]
 example model="":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -44,13 +44,20 @@ serve model:
     href=$({{ stac }} "models/{{ model }}/stac-item.json" mlm:inference)
     docker build -f "models/{{ model }}/Dockerfile" --target inference -t "$href" .
     docker run --rm -it --network host \
-        -e MODEL_MODULE=models.{{ model }}.pipeline \
+        -e MODEL_MODULE=models.{{ model }}.predict \
         "$href" \
         fair.serve.base:create_app --factory --host 0.0.0.0 --port 8090
 
 [doc('End-to-end test: trained ONNX + OAM TMS -> POST /predict (needs prior `just example`)')]
-test-serve model:
-    uv run python scripts/test_serve.py {{ model }}
+[positional-arguments]
+test-serve model *args:
+    uv run python scripts/test_serve.py "$@"
+
+[doc('Put a model, base and fine-tuned, in a local fAIr try-now: `just try <PR | model>`; see `just try --help`')]
+[positional-arguments]
+[no-cd]
+try *args:
+    uv run "{{ justfile_directory() }}/scripts/try.py" "$@"
 
 [doc('Stop the stack (containers stopped, state preserved)')]
 down:
@@ -78,15 +85,9 @@ test:
 validate:
     uv run python scripts/validate_stac_items.py && uv run python scripts/validate_model.py
 
-[doc('End-to-end smoke test against a deployed fAIr API (~30-40 min)')]
-smoke *args:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    uv run python scripts/smoke_e2e.py {{ args }}
-
 [doc('Serve documentation locally')]
 docs:
-    uv sync --group docs && uv run zensical serve
+    uv sync --inexact --group docs && uv run zensical serve
 
 [doc('Run pre-commit hooks and commitizen')]
 commit:

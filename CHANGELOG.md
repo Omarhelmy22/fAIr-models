@@ -12,6 +12,209 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - add ZenML integration for model promotion and STAC catalog synchronization
 - implement STAC catalog management and builders for datasets and models
 
+## v0.7.1 (2026-12-15)
+
+### Fix
+
+- **stac**: name the base model as the pretraining source of a fine-tune and treat multi-region bboxes as global coverage
+
+## v0.7.0 (2026-12-15)
+
+### Refactor
+
+- rename the buildings model to dinov3_convnext_buildings and split the model guide
+
+## v0.6.1 (2026-12-15)
+
+### Fix
+
+- **deps**: add pyyaml to the core dependencies so the fair CLI starts
+- **knative**: serve external entrypoints from their own module
+- **promotion**: require baseline metrics before publishing a local model
+- **examples**: run the locally built image in just example
+- **waste**: license the weights AGPL-3.0-only, as an Ultralytics YOLO fine-tune
+- **waste**: open the preview at zoom 22, the training resolution
+
+## v0.6.0 (2026-12-14)
+
+### Feat
+
+- **chesapeake**: train on GPU
+- **lundai**: tune the confidence threshold in 15 trials by default
+- **promotion**: make tuned inference parameters the local model's defaults
+- add predict_in_blocks for offline inference over large areas
+- **stac**: require training basics, a confidence range and a zoom range in base models
+
+### Fix
+
+- **dinov3_damage**: accept only https footprint URLs and pin the Hugging Face assets
+- **waste**: drop the cell cap and the smaller CI smoke area
+- **waste**: cap cells per prediction, fix the background split and report waste precision and recall
+- **chesapeake**: drop short road fragments and score confidence on the smoothed map
+- **ci**: resolve the changed model from the merge base
+- **ci**: read the canonical ZenML pin from the pipeline extra
+- **try**: build the sample dataset at the zoom of the sample's own imagery
+- **lundai**: autocast to bfloat16 only on GPUs that run it natively
+
+### Refactor
+
+- **models**: declare the fair-py-ops version once per Dockerfile
+- **serve**: serve each model from a predict.py that imports no ZenML or mlflow
+
+## v0.5.0 (2026-12-14)
+
+### Feat
+
+- **stac**: declare fair:recommended_zoom and copy it to local models
+- **stac**: let a prediction leave out optional model inputs
+
+### Fix
+
+- **stac**: name a sample place only when a city is near it
+
+### Refactor
+
+- **stac**: drop fair:recommended_zoom for gsd and the preview zoom
+
+## v0.4.0 (2026-12-13)
+
+### Feat
+
+- **dinov3_damage**: serve the DINOv3 ViT-S/16 damage model
+- **datasets**: accept labels with the class in several properties
+- **models**: tune lundai_convnext_buildings inference parameters after fine-tuning
+- **models**: stop lundai_convnext_buildings fine-tuning early when the val loss stops improving
+- **models**: add base-L2 regularization and set lr to 2e-4
+- **models**: add lundai_convnext_buildings building instance segmentation model
+
+### Fix
+
+- **promotion**: read the dataset pre imagery link without resolving the catalog root
+- **ci**: include scripts and tests paths in workflow triggers
+- **try**: fix try now port pass from arg
+- **preview**: fixes previrew imagery on source to include in stac
+- **trim**: archieved readmnes
+- **models**: output one polygon per building in lundai_convnext_buildings
+- **conftest**: update filename suffix in create_toy_data function
+- **bump**: fixes all baseline scores in the models
+- **readme**: remove unet_tree_segmentation model entry
+
+### Refactor
+
+- **archieve**: archieve old models
+
+## v0.3.41 (2026-12-08)
+
+### Fix
+
+- **baselinemetric**: add baseline metric from the base model along with local ones to compare
+
+## v0.3.40 (2026-12-07)
+
+### Fix
+
+- **dataset**: within
+- **pmtiles**: min zoom
+
+## v0.3.39 (2026-12-04)
+
+### Fix
+
+- **try**: fix just try to bring fair ui
+- **cleanup**: chore , housekeeping ,fix readme inconssistent layout as per stac item
+- **tests**: add GITHUB_TOKEN to step and integration tests for authentication
+
+## v0.3.38 (2026-12-03)
+
+### Fix
+
+- **splits**: fixes issue train val split now makes it compulsory
+
+### Refactor
+
+- **dataset**: refactor how sample dataset gets bundled from chips to cog and parquet
+
+## v0.3.37 (2026-11-30)
+
+### Fix
+
+- **external**: fix support for external mdoels with inference
+
+## v0.3.36 (2026-11-26)
+
+### Feat
+
+- add ChesapeakeRSC v2 road model
+
+### Fix
+
+- **bundle**: fixes bundle to be produced by the fair models itself
+- supply Chesapeake sample for upstream example runner
+- use road fixtures in the Chesapeake example
+- align road predictions with current output requirements
+- **bump**: geomltoolkits version in dino damage
+
+### Refactor
+
+- keep Chesapeake example fix scoped
+- trim road pipeline allocations and fixtures
+- use Rasterio for coordinate transforms
+- keep road contribution scoped to the model
+- simplify road inference and model docs
+
+## v0.3.35 (2026-11-17)
+
+### Fix
+
+- **cpu-limit**: add cpu memory limit to the schema itself
+
+## v0.3.34 (2026-11-16)
+
+### Fix
+
+- **inference**: size offline prediction pods from the base model's fair:* resource keys and retry a failed prediction step twice
+
+## v0.3.33 (2026-11-16)
+
+### Fix
+
+- **executor**: add model executor in serve under threat
+- **test**: fix color
+- **chore**: ignore model sample to precommit hook
+
+## v0.3.32 (2026-11-15)
+
+### Fix
+
+- **datastes**: fix the schema docs and cli with label matching
+- **sample**: refactor samples to individual models
+- **docker**: load docker image from previous job
+
+### Refactor
+
+- **label**: refactors how sample labels should be supplied to give room for models with different leabel schem than default
+- **sample**: refactor how sample of models are changed
+
+## v0.3.31 (2026-11-13)
+
+### Fix
+
+- **pipeline**: dino damage call the predic load session like others
+- **mlruns**: gitignore mock instrumention
+
+## v0.3.30 (2026-11-13)
+
+### Fix
+
+- **outputclass**: fixes every output class with confidence made as compulsory
+- **datasets**: keep every OSM class that shares a tag key
+- **stac**: publish class objects that name the stamped property
+- **stac**: declare the label property that dataset items actually carry
+
+### Refactor
+
+- **stac**: name the label class property in one place
+
 ## v0.3.29 (2026-11-13)
 
 ### Fix
@@ -165,7 +368,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fix
 
-- **source-/home/krschap/code/hotosm/fAIr-models-knative/.venv/bin/activate**: imagetag
+- **dockerfile**: move the model images from bookworm to trixie
 - **dockerfile**: pin the version
 - **pipeline**: conf param temp fix for now and the keyword
 - **model-import**: remove model from the root repo and docker file

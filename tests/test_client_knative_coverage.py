@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import httpx
+import mercantile
 import pystac
 import pytest
 from kubernetes.client.exceptions import ApiException
@@ -370,6 +371,7 @@ def test_setup_register_base_model_and_register_dataset_paths(monkeypatch, tmp_p
 
     monkeypatch.setattr(client_module.pystac.Item, "from_file", lambda _: source_item)
     monkeypatch.setattr(client_module, "count_chips", lambda _: 4)
+    monkeypatch.setattr(client_module, "chips_tile_grid", lambda href: None)
     monkeypatch.setattr(client_module, "create_dataset_archive", lambda **kwargs: None)
     monkeypatch.setattr(client_module, "find_previous_active_item", lambda *args, **kwargs: previous_dataset)
     monkeypatch.setattr(client_module, "build_dataset_item", lambda **kwargs: published_dataset)
@@ -460,6 +462,7 @@ def test_finetune_promote_and_predict_workflows(monkeypatch, tmp_path) -> None:
         ),
     )
     monkeypatch.setattr(client_module, "Client", lambda: zenml_client)
+    monkeypatch.setattr(client, "_adapt_labels", lambda *args: str(tmp_path / "labels"))
 
     training_run = SimpleNamespace(id="train-run", status="completed")
     prediction_run = SimpleNamespace(
@@ -610,13 +613,16 @@ def test_knative_helpers_and_service_upsert(monkeypatch) -> None:
         knative_module.public_predict_url("Model_Name", "fair.example.com")
         == "https://model-name.predict.fair.example.com/predict"
     )
-    assert knative_module._module_from_entrypoint("pkg.module:run") == "pkg.module"
+    assert knative_module._serving_module("models.x.pipeline:run") == "models.x.predict"
+    assert knative_module._serving_module("lac_models.bogota_trees:predict") == "lac_models.bogota_trees"
     with pytest.raises(ValueError):
-        knative_module._module_from_entrypoint("pkg.module")
+        knative_module._serving_module("pkg.module")
 
     manifest = knative_module.build_knative_manifest(_build_base_model_item())
     assert manifest["metadata"]["name"] == "dinov3s-buildings"
     assert manifest["spec"]["template"]["spec"]["containers"][0]["image"] == "https://example.com/model.onnx"
+    env = manifest["spec"]["template"]["spec"]["containers"][0]["env"]
+    assert {"name": "MODEL_MODULE", "value": "models.resnet.predict"} in env
 
     missing_inference = _build_item("missing-inference")
     missing_inference.add_asset(
@@ -849,6 +855,32 @@ def test_register_base_model_skips_the_probe_without_a_domain(monkeypatch: pytes
     assert len(backend.published) == 1
 
 
+@pytest.mark.parametrize(
+    ("pin_images", "expected_href"),
+    [
+        (True, "ghcr.io/hotosm/fair-models/demo@sha256:abc"),
+        (False, "ghcr.io/hotosm/fair-models/demo:ci"),
+    ],
+)
+def test_register_base_model_pins_images_only_when_asked(
+    monkeypatch: pytest.MonkeyPatch, pin_images: bool, expected_href: str
+) -> None:
+    monkeypatch.delenv("FAIR_PREDICT_DOMAIN", raising=False)
+    item = _build_base_model_item()
+    item.assets["mlm:training"].href = "ghcr.io/hotosm/fair-models/demo:ci"
+    client, backend = _gated_client(monkeypatch, item)
+    client._stac_api_url = "http://stac.example.com"
+    monkeypatch.setattr(knative_module, "_knative_serving_installed", lambda: False)
+    monkeypatch.setattr(
+        client_module.registry, "resolve_digest", lambda ref, **_: f"{ref.rsplit(':', 1)[0]}@sha256:abc"
+    )
+
+    client.register_base_model("base.json", pin_images=pin_images)
+
+    assert item.assets["mlm:training"].href == expected_href
+    assert len(backend.published) == 1
+
+
 def _revision(name: str, digest: str, ready: str, message: str = "") -> dict[str, Any]:
     return {
         "metadata": {"name": name, "annotations": {knative_module.TEMPLATE_HASH_ANNOTATION: digest}},
@@ -939,6 +971,9 @@ def test_ensure_knative_service_verifies_when_timeout_set(monkeypatch: pytest.Mo
     assert patches == [{"spec": {"traffic": [{"revisionName": "dinov3s-buildings-00002", "percent": 100}]}}]
 
 
+_CHIPS_GRID = (mercantile.Tile(233651, 2**18, 19), "OAM-{TileCol}-{TileRow}-{TileMatrix}.tif")
+
+
 def _register_from_item(monkeypatch, tmp_path, source_item: pystac.Item) -> tuple[pystac.Item, dict[str, Any]]:
     monkeypatch.chdir(tmp_path)
     source_item.properties["providers"] = [{"name": "provider", "roles": ["producer"]}]
@@ -950,6 +985,7 @@ def _register_from_item(monkeypatch, tmp_path, source_item: pystac.Item) -> tupl
     monkeypatch.setattr(client, "_upload_assets_if_remote", lambda *args, **kwargs: None)
     monkeypatch.setattr(client_module.pystac.Item, "from_file", lambda _: source_item)
     monkeypatch.setattr(client_module, "count_chips", lambda _: 4)
+    monkeypatch.setattr(client_module, "chips_tile_grid", lambda href: _CHIPS_GRID if "chips-post" in href else None)
     monkeypatch.setattr(client_module, "find_previous_active_item", lambda *args, **kwargs: None)
     monkeypatch.setattr(client_module, "validate_item", lambda _: [])
     monkeypatch.setattr(client_module, "create_dataset_archive", lambda **kwargs: archived.append(kwargs))
@@ -963,7 +999,15 @@ def _imagery_links(item: pystac.Item) -> dict[str | None, str | None]:
 
 
 def test_register_dataset_from_item_keeps_the_chips_and_imagery_of_each_input(monkeypatch, tmp_path) -> None:
-    source_item = _build_item("dataset-source", {"title": "Damage", "label:type": "vector", "keywords": ["demo"]})
+    source_item = _build_item(
+        "dataset-source",
+        {
+            "title": "Damage",
+            "label:type": "vector",
+            "label:classes": [{"name": "damage", "classes": ["destroyed"]}],
+            "keywords": ["demo"],
+        },
+    )
     source_item.add_asset("labels", pystac.Asset(href=str(tmp_path / "labels.geojson")))
     for name in ("post", "pre"):
         source_item.add_asset(f"chips-{name}", pystac.Asset(href=str(tmp_path / f"chips-{name}")))
@@ -973,8 +1017,12 @@ def test_register_dataset_from_item_keeps_the_chips_and_imagery_of_each_input(mo
             )
         )
 
+    source_item.properties["tiles:tile_matrix_set"] = {"tileMatrix": [{"tileWidth": 256}]}
+
     published, archived = _register_from_item(monkeypatch, tmp_path, source_item)
 
+    assert published.properties["gsd"] == 0.299
+    assert published.properties["tiles:tile_matrix_set"]["tileMatrix"][0]["tileWidth"] == 256
     assert {key: published.assets[key].href for key in ("chips-post", "chips-pre")} == {
         "chips-post": str(tmp_path / "chips-post"),
         "chips-pre": str(tmp_path / "chips-pre"),
@@ -1021,6 +1069,7 @@ def test_register_dataset_from_params_archives_and_publishes_pre_event_chips(mon
     monkeypatch.setattr(client, "_get_backend", lambda: backend)
     monkeypatch.setattr(client, "_upload_assets_if_remote", lambda *args, **kwargs: None)
     monkeypatch.setattr(client_module, "count_chips", lambda _: 4)
+    monkeypatch.setattr(client_module, "chips_tile_grid", lambda href: None)
     monkeypatch.setattr(client_module, "find_previous_active_item", lambda *args, **kwargs: None)
     monkeypatch.setattr(client_module, "validate_item", lambda _: [])
     monkeypatch.setattr(client_module, "create_dataset_archive", lambda **kwargs: archived.append(kwargs))
@@ -1043,6 +1092,73 @@ def test_register_dataset_from_params_archives_and_publishes_pre_event_chips(mon
     assert backend.published[0][1].assets["chips-pre"].href.endswith("chips-pre")
 
 
+def test_register_dataset_from_params_describes_the_chip_grid_at_the_given_chip_size(monkeypatch, tmp_path) -> None:
+    monkeypatch.chdir(tmp_path)
+    chips = tmp_path / "chips"
+    chips.mkdir()
+    for x in (233651, 233652):
+        (chips / f"OAM-{x}-{2**18}-19.tif").write_bytes(b"x")
+    point = {"type": "Feature", "geometry": {"type": "Point", "coordinates": [85.5, 27.6]}, "properties": {}}
+    (tmp_path / "labels.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": [point]}))
+    backend = DummyBackend()
+    client = FairClient(catalog_path="catalog.json")
+    monkeypatch.setattr(client, "_get_backend", lambda: backend)
+    monkeypatch.setattr(client, "_upload_assets_if_remote", lambda *args, **kwargs: None)
+    monkeypatch.setattr(client_module, "find_previous_active_item", lambda *args, **kwargs: None)
+    monkeypatch.setattr(client_module, "validate_item", lambda _: [])
+    monkeypatch.setattr(client_module, "create_dataset_archive", lambda **kwargs: None)
+
+    params = client_module.DatasetItemParams(
+        label_type="vector",
+        label_tasks=["segmentation"],
+        label_classes=[{"name": "building", "classes": ["building"]}],
+        keywords=["building"],
+        chips_hrefs={"image": str(chips)},
+        labels_href=str(tmp_path / "labels.geojson"),
+        title="Buildings",
+        description="demo",
+        user_id="tester",
+        providers=[{"name": "provider", "roles": ["producer"]}],
+        chip_size=512,
+    )
+    client._register_dataset_from_params(params, user_id="tester")
+
+    item = backend.published[0][1]
+    matrix = item.properties["tiles:tile_matrix_set"]["tileMatrix"][0]
+    assert (matrix["identifier"], matrix["tileWidth"], item.properties["gsd"]) == ("19", 512, 0.149)
+    assert item.extra_fields["asset_templates"]["chips-image"]["href"] == (
+        f"{chips}/OAM-{{TileCol}}-{{TileRow}}-{{TileMatrix}}.tif"
+    )
+
+
+def _client_with_catalog(monkeypatch, tmp_path, backend: DummyBackend) -> FairClient:
+    client = FairClient(stac_api_url="https://stac.example.com", config_dir=str(tmp_path))
+    monkeypatch.setattr(client, "_get_backend", lambda: backend)
+    monkeypatch.setattr(client, "_artifact_store_prefix", lambda: None)
+    monkeypatch.setattr(client, "_pipeline_module_from_item", lambda _: "models.demo.pipeline")
+    return client
+
+
+def test_submit_predict_rejects_a_local_model_without_a_base_model_id(monkeypatch, tmp_path) -> None:
+    local_model = _build_item("local-model", {"mlm:input": [{"name": "image"}]})
+    client = _client_with_catalog(
+        monkeypatch, tmp_path, DummyBackend({(LOCAL_MODELS_COLLECTION, "local-model"): local_model})
+    )
+
+    with pytest.raises(FairClientError, match="missing 'fair:base_model_id'"):
+        client.submit_predict(local_model_id="local-model", input_images={"image": "s3://bucket/input"})
+
+
+def test_submit_predict_fails_when_the_base_model_is_missing(monkeypatch, tmp_path) -> None:
+    local_model = _build_item("local-model", {"fair:base_model_id": "gone", "mlm:input": [{"name": "image"}]})
+    client = _client_with_catalog(
+        monkeypatch, tmp_path, DummyBackend({(LOCAL_MODELS_COLLECTION, "local-model"): local_model})
+    )
+
+    with pytest.raises(KeyError, match="gone"):
+        client.submit_predict(local_model_id="local-model", input_images={"image": "s3://bucket/input"})
+
+
 def test_submit_predict_passes_params_to_the_inference_config(monkeypatch, tmp_path) -> None:
     local_model = _build_item(
         "local-model",
@@ -1053,16 +1169,19 @@ def test_submit_predict_passes_params_to_the_inference_config(monkeypatch, tmp_p
             "fair:hyperparameters_spec": [{"key": "confidence_threshold", "type": "float", "default": 0.5}],
         },
     )
-    backend = DummyBackend({(LOCAL_MODELS_COLLECTION, local_model.id): local_model})
+    base_model = _build_item("base", {"fair:memory_limit": "8Gi"})
+    backend = DummyBackend(
+        {(LOCAL_MODELS_COLLECTION, local_model.id): local_model, (BASE_MODELS_COLLECTION, base_model.id): base_model}
+    )
     client = FairClient(stac_api_url="https://stac.example.com", config_dir=str(tmp_path))
-    config_calls: list[tuple[Any, ...]] = []
+    config_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
     monkeypatch.setattr(client, "_get_backend", lambda: backend)
     monkeypatch.setattr(client, "_artifact_store_prefix", lambda: None)
     monkeypatch.setattr(client, "_pipeline_module_from_item", lambda _: "models.demo.pipeline")
     monkeypatch.setattr(
         client_module,
         "generate_inference_config",
-        lambda *args: config_calls.append(args) or {"parameters": {}},
+        lambda *args, **kwargs: config_calls.append((args, kwargs)) or {"parameters": {}},
     )
     run = SimpleNamespace(id="predict-run", status="running")
     fake_module = SimpleNamespace(inference_pipeline=DummyPipeline(run))
@@ -1073,7 +1192,9 @@ def test_submit_predict_passes_params_to_the_inference_config(monkeypatch, tmp_p
     )
 
     assert run_id == "predict-run"
-    assert config_calls[0][2] == {"confidence_threshold": 0.8}
+    args, kwargs = config_calls[0]
+    assert args[2] == {"confidence_threshold": 0.8}
+    assert kwargs["resources_item"] is base_model
 
 
 @pytest.mark.parametrize(
@@ -1168,3 +1289,26 @@ def test_cluster_configured_is_false_without_any_kubernetes_config(monkeypatch: 
     monkeypatch.setattr(config, "load_kube_config", missing)
 
     assert knative_module.cluster_configured() is False
+
+
+def test_promote_leaves_the_zenml_stage_unchanged_when_publishing_fails(monkeypatch, tmp_path) -> None:
+    client = FairClient(
+        stac_api_url="https://stac.example.com",
+        dsn="postgresql://example",
+        config_dir=str(tmp_path / "config"),
+        upload_artifacts=False,
+    )
+    zenml_client = SimpleNamespace(list_model_versions=lambda **_: [SimpleNamespace(id="v1", number=1)])
+    monkeypatch.setattr(client_module, "Client", lambda: zenml_client)
+    monkeypatch.setattr(client, "_get_backend", lambda: None)
+    stage_changes: list[tuple[str, int]] = []
+    monkeypatch.setattr(client_module, "promote_model_version", lambda *args: stage_changes.append(args))
+
+    def refuse(**_: Any) -> None:
+        raise RuntimeError("No 'split_info' artifact found")
+
+    monkeypatch.setattr(client_module, "publish_promoted_model", refuse)
+
+    with pytest.raises(RuntimeError, match="split_info"):
+        client.promote("demo-model", base_model_id="base", dataset_id="dataset")
+    assert stage_changes == []

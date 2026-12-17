@@ -1,0 +1,92 @@
+{
+  "type": "Feature",
+  "stac_version": "1.1.0",
+  "stac_extensions": [
+    "https://stac-extensions.github.io/label/v1.0.1/schema.json",
+    "https://stac-extensions.github.io/file/v2.1.0/schema.json",
+    "https://stac-extensions.github.io/version/v1.2.0/schema.json",
+    "https://hotosm.github.io/fAIr-models/schemas/v1.0.0/dataset/schema.json"
+  ],
+  "id": "dinov3-damage-sample",
+  "geometry": {
+    "type": "MultiPolygon",
+    "coordinates": [
+      [
+        [
+          [85.14268341064454, 27.91920730552521],
+          [85.15364227294921, 27.91920730552521],
+          [85.15364227294921, 27.92888702041173],
+          [85.14268341064454, 27.92888702041173],
+          [85.14268341064454, 27.91920730552521]
+        ]
+      ]
+    ]
+  },
+  "bbox": [85.14268341064454, 27.91920730552521, 85.15364227294921, 27.92888702041173],
+  "properties": {
+    "title": "dinov3-damage-sample",
+    "description": "Sample for the dinov3_damage pipeline: OSM building and destroyed:building footprints over Vantor pre-event and post-event OpenAerialMap imagery of the 2026 debris flow in Trishuli, Nepal.",
+    "label:type": "vector",
+    "label:tasks": ["semantic-segmentation"],
+    "label:classes": [
+      {
+        "name": "building",
+        "classes": ["barn", "house", "residential", "retail", "yes"]
+      },
+      {
+        "name": "destroyed:building",
+        "classes": ["industrial", "yes"]
+      }
+    ],
+    "label:properties": ["building", "destroyed:building"],
+    "keywords": ["building", "semantic-segmentation", "polygon"],
+    "fair:user_id": "anonymous",
+    "version": "1",
+    "deprecated": false,
+    "providers": [
+      {
+        "name": "anonymous",
+        "roles": ["producer"]
+      }
+    ],
+    "fair:source_imagery": "https://api.imagery.hotosm.org/raster/collections/openaerialmap/tiles/WebMercatorQuad/{z}/{x}/{y}?assets=visual&ids=6a9fc8629626406760102f7d",
+    "fair:geometry_type": "polygon",
+    "license": "ODbL-1.0",
+    "label:description": "OSM footprints with their tags: building marks a standing building (no damage) and destroyed:building one the 2026 debris flow destroyed, as mapped by OSM contributors.",
+    "created": "2026-12-11T12:00:15.684547+00:00",
+    "updated": "2026-12-11T12:00:15.684547+00:00",
+    "datetime": "2026-12-11T12:00:15.684547Z"
+  },
+  "links": [
+    {
+      "rel": "source",
+      "href": "https://api.imagery.hotosm.org/raster/collections/openaerialmap/tiles/WebMercatorQuad/{z}/{x}/{y}?assets=visual&ids=6a92f09910691da75dd828c3",
+      "title": "Imagery for input pre"
+    },
+    {
+      "rel": "source",
+      "href": "https://api.imagery.hotosm.org/raster/collections/openaerialmap/tiles/WebMercatorQuad/{z}/{x}/{y}?assets=visual&ids=6a9fc8629626406760102f7d",
+      "title": "Imagery for input post"
+    }
+  ],
+  "assets": {
+    "chips-pre": {
+      "href": "pre.tif",
+      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+      "title": "Chips for input pre",
+      "roles": ["data"]
+    },
+    "chips-post": {
+      "href": "post.tif",
+      "type": "image/tiff; application=geotiff; profile=cloud-optimized",
+      "title": "Chips for input post",
+      "roles": ["data"]
+    },
+    "labels": {
+      "href": "labels.parquet",
+      "type": "application/vnd.apache.parquet",
+      "title": "Training labels",
+      "roles": ["labels"]
+    }
+  }
+}

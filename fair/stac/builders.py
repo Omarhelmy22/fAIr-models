@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import pystac
 
+from fair.bundle import LABELS_LAYER
 from fair.stac.constants import (
     BASE_MODEL_EXTENSIONS,
     CONTAINER_REGISTRIES,
@@ -15,6 +16,10 @@ from fair.stac.constants import (
     DATASET_EXTENSIONS,
     LOCAL_MODEL_EXTENSIONS,
     OCI_IMAGE_INDEX_TYPE,
+    PARQUET_MEDIA_TYPE,
+    PMTILES_MEDIA_TYPE,
+    TILED_ASSETS_SCHEMA,
+    WEB_MAP_LINKS_SCHEMA,
 )
 from fair.stac.inputs import input_chips_asset, input_imagery_title
 from fair.stac.location import coverage_from_bbox, place_from_center
@@ -50,6 +55,8 @@ class DatasetItemParams:
     self_href: str | None = None
     predecessor_version_href: str | None = None
     geometry_type: Literal["point", "line", "polygon"] | None = None
+    bundle_hrefs: dict[str, str] | None = None
+    chip_size: int | None = None
 
 
 CheckpointArtifactType = Literal[
@@ -202,6 +209,65 @@ def _raster_bands_from_model_input(mlm_input: list[dict[str, Any]]) -> list[dict
     return bands or None
 
 
+_BUNDLE_ASSETS: dict[str, tuple[str, list[str], str]] = {
+    "labels_parquet": (PARQUET_MEDIA_TYPE, ["labels"], "Labels (GeoParquet)"),
+    "tiles_parquet": (PARQUET_MEDIA_TYPE, ["metadata"], "Tile index (GeoParquet)"),
+    "imagery_pmtiles": (PMTILES_MEDIA_TYPE, ["data"], "Imagery (PMTiles)"),
+    "labels_pmtiles": (PMTILES_MEDIA_TYPE, ["labels", "overview"], "Labels (PMTiles)"),
+}
+
+
+def add_bundle_links(item: pystac.Item) -> None:
+    """Link the bundle's PMTiles assets as Web Map Links, at their final hrefs."""
+    for key, asset in item.assets.items():
+        if asset.media_type != PMTILES_MEDIA_TYPE:
+            continue
+        # No link type: stac-pydantic 3.1 (stac-fastapi-pgstac 5.0.2) limits Link.type to its MimeTypes enum.
+        link = pystac.Link(rel="pmtiles", target=asset.href, title=asset.title)
+        if key == "labels_pmtiles":
+            link.extra_fields["pmtiles:layers"] = [LABELS_LAYER]
+        item.add_link(link)
+    if any(link.rel == "pmtiles" for link in item.links) and WEB_MAP_LINKS_SCHEMA not in item.stac_extensions:
+        item.stac_extensions = [*item.stac_extensions, WEB_MAP_LINKS_SCHEMA]
+
+
+_WEB_MERCATOR_HALF_WIDTH_M = 20037508.342789244
+_OGC_STANDARD_PIXEL_M = 0.00028
+_CHIPS_TILE_MATRIX_SET = "fAIrChips"
+
+
+def _add_chips_tile_grid(
+    item: pystac.Item, chips_hrefs: dict[str, str], chip_size: int, zoom: int, name_template: str
+) -> None:
+    pixel_m = 2 * _WEB_MERCATOR_HALF_WIDTH_M / (2**zoom * chip_size)
+    item.properties["tiles:tile_matrix_set"] = {
+        "type": "TileMatrixSetType",
+        "identifier": _CHIPS_TILE_MATRIX_SET,
+        "supportedCRS": "http://www.opengis.net/def/crs/EPSG/0/3857",
+        "tileMatrix": [
+            {
+                "type": "TileMatrixType",
+                "identifier": str(zoom),
+                "scaleDenominator": pixel_m / _OGC_STANDARD_PIXEL_M,
+                "topLeftCorner": [-_WEB_MERCATOR_HALF_WIDTH_M, _WEB_MERCATOR_HALF_WIDTH_M],
+                "tileWidth": chip_size,
+                "tileHeight": chip_size,
+                "matrixWidth": 2**zoom,
+                "matrixHeight": 2**zoom,
+            }
+        ],
+    }
+    item.extra_fields["asset_templates"] = {
+        input_chips_asset(name): {
+            "href": f"{href.rstrip('/')}/{name_template}",
+            "roles": ["data"],
+            "title": f"Chip for input {name}",
+        }
+        for name, href in chips_hrefs.items()
+    }
+    item.stac_extensions.append(TILED_ASSETS_SCHEMA)
+
+
 def build_dataset_item(
     label_type: Literal["vector", "raster"],
     label_tasks: list[str],
@@ -230,6 +296,11 @@ def build_dataset_item(
     self_href: str | None = None,
     predecessor_version_href: str | None = None,
     geometry_type: Literal["point", "line", "polygon"] | None = None,
+    bundle_hrefs: dict[str, str] | None = None,
+    gsd: float | None = None,
+    chip_size: int | None = None,
+    chips_zoom: int | None = None,
+    chip_name_template: str | None = None,
 ) -> pystac.Item:
     _validate_providers(providers)
     if not chips_hrefs:
@@ -245,9 +316,11 @@ def build_dataset_item(
 
     resolved_id = item_id if item_id is not None else _slugify(title)
 
-    resolved_label_properties = (
-        label_properties if label_properties is not None else (None if label_type == "raster" else ["class"])
-    )
+    if label_type == "vector" and not label_properties:
+        # https://github.com/stac-extensions/label#class-object: each class `name` is a feature property.
+        label_properties = [cls["name"] for cls in label_classes]
+        if not label_properties:
+            raise ValueError("vector labels need label_classes naming the feature properties that hold the classes")
 
     properties: dict[str, Any] = {
         "title": title,
@@ -255,7 +328,7 @@ def build_dataset_item(
         "label:type": label_type,
         "label:tasks": label_tasks,
         "label:classes": label_classes,
-        "label:properties": resolved_label_properties,
+        "label:properties": label_properties,
         "keywords": keywords,
         "fair:user_id": user_id,
         "version": version,
@@ -264,6 +337,8 @@ def build_dataset_item(
     }
     if chip_count is not None:
         properties["fair:chip_count"] = chip_count
+    if gsd is not None:
+        properties["gsd"] = gsd
     if source_imagery is not None:
         properties["fair:source_imagery"] = source_imagery
     if geometry_type is not None:
@@ -285,8 +360,10 @@ def build_dataset_item(
         bbox=bbox,
         datetime=now,
         properties=properties,
-        stac_extensions=DATASET_EXTENSIONS,
+        stac_extensions=list(DATASET_EXTENSIONS),
     )
+    if chip_size is not None and chips_zoom is not None and chip_name_template is not None:
+        _add_chips_tile_grid(item, chips_hrefs, chip_size, chips_zoom, chip_name_template)
 
     for input_name, href in (imagery_hrefs or {}).items():
         item.add_link(pystac.Link(rel="source", target=href, title=input_imagery_title(input_name)))
@@ -310,6 +387,12 @@ def build_dataset_item(
             title="Training labels",
         ),
     )
+    for key, href in (bundle_hrefs or {}).items():
+        base = "imagery_pmtiles" if key.startswith("imagery_pmtiles") else key
+        media_type, roles, asset_title = _BUNDLE_ASSETS[base]
+        if key != base:
+            asset_title = f"{asset_title}, input {key.removeprefix('imagery_pmtiles_')}"
+        item.add_asset(key, pystac.Asset(href=href, media_type=media_type, roles=roles, title=asset_title))
     if download_href:
         item.add_asset(
             "download",
@@ -478,11 +561,11 @@ def _compose_local_preview(
     bbox: list[float],
     source_imagery: str | None,
     thumbnail_href: str | None,
+    pre_source_imagery: str | None = None,
 ) -> dict[str, Any] | None:
     """Compose the local fair:preview from the base preview and the training AOI.
 
-    Returns None when neither a base fair:preview nor a legacy fair:recommended_zoom is
-    present to seed zoom, since center, zoom and imagery are all required by the schema.
+    Returns None when the result lacks a zoom or imagery, since the schema requires both.
     """
     base_preview = base_props.get("fair:preview")
     preview: dict[str, Any] = copy.deepcopy(base_preview) if isinstance(base_preview, dict) else {}
@@ -496,9 +579,8 @@ def _compose_local_preview(
         # The dataset imagery replaces the base sample, so do not inherit the base's
         # imagery name/attribution which would mislabel the new tiles.
         preview["imagery"] = {"url": source_imagery, "type": "tms"}
-
-    if "zoom" not in preview and "fair:recommended_zoom" in base_props:
-        preview["zoom"] = {"recommended": base_props["fair:recommended_zoom"]}
+    if source_imagery is not None and pre_source_imagery is not None:
+        preview["pre_imagery"] = {"url": pre_source_imagery, "type": "tms"}
 
     if thumbnail_href is not None:
         preview["thumbnail_href"] = thumbnail_href
@@ -535,6 +617,7 @@ def build_local_model_item(
     mlm_name: str | None = None,
     geometry: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
+    baseline_metrics: dict[str, Any] | None = None,
     labeled_chip_count: int | None = None,
     thumbnail_href: str | None = None,
     predecessor_version_href: str | None = None,
@@ -549,6 +632,9 @@ def build_local_model_item(
     split_info: dict[str, Any] | None = None,
     training_metrics_href: str | None = None,
     source_imagery: str | None = None,
+    splits_href: str | None = None,
+    gsd: float | None = None,
+    pre_source_imagery: str | None = None,
 ) -> pystac.Item:
     _validate_providers(providers)
     geom = geometry if geometry is not None else base_model_item.geometry
@@ -569,7 +655,7 @@ def build_local_model_item(
         "mlm:framework": base_props.get("mlm:framework"),
         "mlm:framework_version": base_props.get("mlm:framework_version"),
         "mlm:pretrained": True,
-        "mlm:pretrained_source": base_model_href,
+        "mlm:pretrained_source": base_props.get("title"),
         "mlm:input": base_props.get("mlm:input"),
         "mlm:output": base_props.get("mlm:output"),
         "mlm:hyperparameters": mlm_hyperparameters,
@@ -599,21 +685,27 @@ def build_local_model_item(
         "fair:metrics_spec",
         "fair:hyperparameters_spec",
         "fair:category",
+        "mlm:total_parameters",
+        "fair:flops",
     ):
         if field in base_props:
             properties[field] = base_props[field]
+    if gsd is not None:
+        properties["gsd"] = gsd
     if "cube:variables" in base_props:
         properties["cube:variables"] = base_props["cube:variables"]
         properties["cube:dimensions"] = _dimensions_within_bbox(base_props["cube:dimensions"], bbox)
 
     # The dataset's imagery is used because the chips were cut from it.
     properties["fair:coverage"] = coverage_from_bbox(bbox)
-    preview = _compose_local_preview(base_props, bbox, source_imagery, thumbnail_href)
+    preview = _compose_local_preview(base_props, bbox, source_imagery, thumbnail_href, pre_source_imagery)
     if preview is not None:
         properties["fair:preview"] = preview
 
     if metrics:
         properties["fair:metrics"] = dict(metrics)
+    if baseline_metrics:
+        properties["fair:baseline_metrics"] = dict(baseline_metrics)
 
     if training_started_at:
         properties["fair:training_started_at"] = training_started_at
@@ -703,7 +795,7 @@ def build_local_model_item(
         ),
     )
 
-    for key in ("source-code", "mlm:training", "mlm:inference", "mlm:inference-endpoint"):
+    for key in ("source-code", "readme", "mlm:training", "mlm:inference", "mlm:inference-endpoint"):
         if key in base_model_item.assets:
             item.add_asset(key, base_model_item.assets[key].clone())
 
@@ -726,6 +818,17 @@ def build_local_model_item(
                 media_type="application/json",
                 roles=["metadata"],
                 title="Per-epoch training metrics",
+            ),
+        )
+
+    if splits_href:
+        item.add_asset(
+            "splits",
+            pystac.Asset(
+                href=splits_href,
+                media_type="application/geo+json",
+                roles=["metadata"],
+                title="Train, validation and test areas",
             ),
         )
 
